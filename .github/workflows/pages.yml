@@ -1,0 +1,82 @@
+name: Deploy webterm to Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'pages/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pages 是纯静态站点，没有构建步骤。
+      # 这里做一次完整性校验，防止把缺文件的状态发布出去。
+      - name: Validate required assets
+        run: |
+          set -e
+          for f in index.html \
+                   _vendor/xterm.js _vendor/xterm.css _vendor/addon-fit.js \
+                   _vendor/libv86.js _vendor/v86.wasm \
+                   _vendor/seabios.bin _vendor/vgabios.bin \
+                   _vendor/linux4.iso; do
+            if [ ! -f "pages/$f" ]; then
+              echo "::error file=pages/$f::missing required asset"
+              exit 1
+            fi
+          done
+          echo "all assets present"
+
+      - name: Check page syntax
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Check inline script parses
+        run: |
+          # 抽出 index.html 里的 inline script，单独做语法检查
+          node -e '
+            const fs=require("fs");
+            const html=fs.readFileSync("pages/index.html","utf8");
+            const m=[...html.matchAll(/<script(?![^>]*src=)[^>]*>([\s\S]*?)<\/script>/g)];
+            if(!m.length){console.error("no inline script");process.exit(1);}
+            fs.writeFileSync("/tmp/inline.js",m[m.length-1][1]);
+          '
+          node --check /tmp/inline.js
+          echo "inline script parses"
+
+      - name: Assemble site
+        run: |
+          mkdir -p _site
+          cp pages/index.html _site/
+          cp -r pages/_vendor _site/
+          echo "--- site contents ---"
+          ls -la _site
+          du -sh _site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

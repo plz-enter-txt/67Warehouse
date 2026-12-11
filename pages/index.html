@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>webterm · 浏览器里的 Linux 终端</title>
+<link rel="stylesheet" href="_vendor/xterm.css">
+<style>
+  :root {
+    --bg: #0b0f14;
+    --bar: #111820;
+    --fg: #c9d1d9;
+    --accent: #58a6ff;
+    --dim: #6e7681;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #ff7b72;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+    overflow: hidden;
+  }
+  #app { display: flex; flex-direction: column; height: 100vh; }
+
+  header {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 9px 14px; background: var(--bar);
+    border-bottom: 1px solid #1f2937; font-size: 13px; flex: none;
+    user-select: none;
+  }
+  .brand { font-weight: 600; letter-spacing: .3px; }
+  .brand small { color: var(--dim); font-weight: 400; margin-left: 6px; }
+  .spacer { flex: 1; }
+  .status { display: flex; align-items: center; gap: 7px; color: var(--dim); font-size: 12px; }
+  .led { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); transition: .3s; }
+  .led.on { background: var(--ok); box-shadow: 0 0 8px #3fb95088; }
+  .led.err { background: var(--err); }
+  button {
+    background: #1c2632; color: var(--fg); border: 1px solid #2a3746;
+    padding: 5px 12px; border-radius: 6px; font-size: 12px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { background: #24303e; border-color: #3b4c60; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); color: #06101c; border: none; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: #79b8ff; }
+
+  #boot {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    padding: 24px; overflow: auto;
+  }
+  .card {
+    text-align: center; max-width: 560px; padding: 32px 38px;
+    border: 1px solid #1f2937; border-radius: 14px; background: #0f151d;
+  }
+  .card h1 { font-size: 21px; margin: 0 0 10px; font-weight: 600; }
+  .card p { color: var(--dim); font-size: 13px; line-height: 1.8; margin: 0 0 8px; }
+  .card .note { font-size: 12px; color: #8b949e; }
+  .card button { margin-top: 18px; font-size: 14px; padding: 10px 28px; }
+  .card button.primary { background: var(--accent); color: #06101c; border: none; font-weight: 600; }
+  .progress { width: 100%; height: 5px; background: #1c2632; border-radius: 3px; overflow: hidden; margin-top: 20px; }
+  .progress > i { display: block; height: 100%; width: 0%; background: var(--accent); transition: width .25s; }
+  .stage { margin-top: 10px; font-size: 12px; color: var(--dim); font-family: ui-monospace, monospace; }
+
+  #term { flex: 1; padding: 8px 4px 8px 12px; min-height: 0; display: none; }
+  #term.on { display: block; }
+  .xterm { height: 100%; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <span class="brand">webterm <small>Linux in your browser</small></span>
+    <div class="spacer"></div>
+    <div class="status"><span id="led" class="led"></span><span id="state">未启动</span></div>
+    <button id="reboot" disabled>重启</button>
+    <button id="fullscreen" title="全屏">全屏</button>
+  </header>
+  <div id="boot">
+    <div class="card">
+      <h1>浏览器里的 Linux 终端</h1>
+      <p>整个 Linux 系统以 WebAssembly 的形式运行在<b>你的浏览器里</b>——没有服务器后端，不需要联网。</p>
+      <p>点「启动」后会加载虚拟机（首次约 10&nbsp;MB），随后你可以在里面执行真实命令。</p>
+      <p class="note">提示：每个访客的机器是彼此隔离的，运行在浏览器沙箱内。</p>
+      <button id="go" class="primary">启动 Linux</button>
+      <div class="progress" id="progress" style="display:none"><i></i></div>
+      <div class="stage" id="stage"></div>
+    </div>
+  </div>
+  <div id="term"></div>
+</div>
+
+<script src="_vendor/xterm.js"></script>
+<script src="_vendor/addon-fit.js"></script>
+<script src="_vendor/libv86.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var ASSETS = "_vendor/";
+  var LINUX_ROWS = 25, LINUX_COLS = 80;
+
+  var el = {
+    boot: document.getElementById("boot"),
+    term: document.getElementById("term"),
+    go: document.getElementById("go"),
+    reboot: document.getElementById("reboot"),
+    fullscreen: document.getElementById("fullscreen"),
+    led: document.getElementById("led"),
+    state: document.getElementById("state"),
+    progress: document.getElementById("progress"),
+    progressBar: document.querySelector("#progress > i"),
+    stage: document.getElementById("stage")
+  };
+
+  var term = null, fit = null, emulator = null, poller = null;
+  var booted = false, dead = false;
+  var lastLines = [], lastCursor = null;
+
+  function setState(text, cls) {
+    el.state.textContent = text;
+    el.led.className = "led" + (cls ? " " + cls : "");
+  }
+
+  function progress(pct, stage) {
+    el.progress.style.display = "block";
+    el.progressBar.style.width = Math.max(0, Math.min(100, pct)) + "%";
+    if (stage) el.stage.textContent = stage;
+  }
+
+  // ------------------------------------------------------------ xterm
+  function initTerm() {
+    if (term) return;
+    term = new Terminal({
+      cursorBlink: true,
+      fontFamily: '"DejaVu Sans Mono", "Noto Sans Mono CJK SC", Menlo, monospace',
+      fontSize: 14,
+      lineHeight: 1.2,
+      scrollback: 2000,
+      convertEol: false,
+      theme: {
+        background: "#0b0f14", foreground: "#c9d1d9",
+        cursor: "#58a6ff", cursorAccent: "#0b0f14",
+        selectionBackground: "#264a6e",
+        black: "#484f58", red: "#ff7b72", green: "#3fb950", yellow: "#d29922",
+        blue: "#58a6ff", magenta: "#bc8cff", cyan: "#39c5cf", white: "#b1bac4",
+        brightBlack: "#6e7681", brightRed: "#ffa198", brightGreen: "#56d364",
+        brightYellow: "#e3b341", brightBlue: "#79c0ff", brightMagenta: "#d2a8ff",
+        brightCyan: "#56d4dd", brightWhite: "#f0f6fc"
+      }
+    });
+    fit = new FitAddon.FitAddon();
+    term.loadAddon(fit);
+    term.open(el.term);
+    fit.fit();
+    if (window.__WEBTERM_DEBUG) window.__WEBTERM_DEBUG.term = term;
+
+    // 按键 -> guest。只处理"打印型"字符与常用控制键，
+    // 其余（方向键、功能键）交给 guest 自己的键盘处理。
+    term.onData(function (d) {
+      if (!emulator || dead) return;
+      sendKeys(d);
+    });
+
+    window.addEventListener("resize", function () {
+      if (term) { try { fit.fit(); } catch (e) {} }
+    });
+  }
+
+  var KEYCODES = {
+    "\r": 13, "\n": 13, "\t": 9, "\x7f": 8, "\b": 8,
+    "\x1b": 27, "\x1b[A": 38, "\x1b[B": 40, "\x1b[C": 39, "\x1b[D": 37,
+    "\x1bOA": 38, "\x1bOB": 40, "\x1bOC": 39, "\x1bOD": 37,
+    "\x1b[H": 36, "\x1b[F": 35, "\x1b[1~": 36, "\x1b[4~": 35,
+    "\x1b[3~": 46, "\x1b[5~": 37, "\x1b[6~": 39
+  };
+
+  function sendKeys(d) {
+    var ka = emulator.keyboard_adapter;
+    if (!ka) return;
+    try {
+      // 先查特殊键映射（含 Backspace=0x7f、Enter=0x0d、Tab、Esc、方向键等）
+      if (KEYCODES[d] !== undefined) { ka.simulate_press(KEYCODES[d]); return; }
+      if (d.length === 1) {
+        var code = d.charCodeAt(0);
+        if (code >= 32 && code < 127) { ka.simulate_char(d); return; }
+      }
+      // 其余交给高层接口（可能含组合键序列）
+      if (emulator.keyboard_send_text) emulator.keyboard_send_text(d);
+    } catch (e) {
+      /* 忽略单次发送失败 */
+    }
+  }
+
+  // ------------------------------------------------------------ VGA 文本 -> xterm
+  function pollScreen() {
+    if (!emulator || dead || !emulator.screen_adapter) return;
+    var lines;
+    try {
+      lines = emulator.screen_adapter.get_text_screen();
+    } catch (e) {
+      return;
+    }
+    if (!lines || !lines.length) return;
+
+    // 首次：整屏写入
+    if (!booted) {
+      booted = true;
+      el.boot.style.display = "none";
+      el.term.classList.add("on");
+      el.reboot.disabled = false;
+      setState("运行中", "on");
+      try { fit.fit(); } catch (e) {}
+      lastLines = lines.slice();
+      term.write(lines.join("\r\n"));
+      return;
+    }
+
+    // 增量：找到第一处变化行，只重写变化部分
+    var changed = false, start = -1;
+    var n = Math.max(lines.length, lastLines.length);
+    for (var i = 0; i < n; i++) {
+      if (lines[i] !== lastLines[i]) { start = i; changed = true; break; }
+    }
+    if (!changed) return;
+
+    // 变化行之前的部分不动；变化处开始重写到屏幕末尾
+    var tail = lines.slice(start).join("\r\n");
+    // 清掉残留的多余行
+    if (lines.length < lastLines.length) {
+      tail += "\r\n" + new Array(lastLines.length - lines.length + 1).join("\x1b[K");
+    }
+    term.write("\r\n" + new Array(start + 1).join("\x1b[1A") + tail);
+    lastLines = lines.slice();
+  }
+
+  // ------------------------------------------------------------ 启动
+  function boot() {
+    if (emulator) return;
+    el.go.disabled = true;
+    el.reboot.disabled = true;
+    setState("启动中…", "");
+    progress(5, "准备中…");
+
+    try {
+      emulator = new V86({
+        wasm_path: ASSETS + "v86.wasm",
+        memory_size: 32 * 1024 * 1024,
+        vga_memory_size: 2 * 1024 * 1024,
+        bios: { url: ASSETS + "seabios.bin" },
+        vga_bios: { url: ASSETS + "vgabios.bin" },
+        cdrom: { url: ASSETS + "linux4.iso" },
+        screen_container: null,
+        autostart: true
+      });
+    } catch (e) {
+      fail("无法创建虚拟机：" + e.message);
+      return;
+    }
+
+    progress(20, "加载虚拟机…");
+
+    // emulator-loaded: WASM + 镜像都已就绪，机器即将启动
+    emulator.add_listener("emulator-loaded", function () {
+      progress(55, "启动内核…");
+      setState("启动中…", "");
+      if (window.__WEBTERM_DEBUG) window.__WEBTERM_DEBUG.emulator = emulator;
+      poller = setInterval(pollScreen, 120);
+    });
+
+    emulator.add_listener("emulator-started", function () {
+      progress(75, "运行中…");
+    });
+
+    emulator.add_listener("emulator-stopped", function () {
+      dead = true;
+      if (poller) { clearInterval(poller); poller = null; }
+      setState("已停止", "err");
+      if (term) term.write("\r\n\x1b[2m[虚拟机已停止]\x1b[0m\r\n");
+    });
+
+    // 启动进度提示
+    var tick = setInterval(function () {
+      if (!emulator || dead) { clearInterval(tick); return; }
+      if (booted) { clearInterval(tick); return; }
+      var p = 25;
+      try {
+        if (emulator.v86 && emulator.v86.cpu) p = 60;
+      } catch (e) {}
+      progress(p, p >= 60 ? "启动内核…" : "加载镜像…");
+    }, 500);
+    setTimeout(function () { clearInterval(tick); }, 30000);
+  }
+
+  function fail(msg) {
+    dead = true;
+    if (poller) { clearInterval(poller); poller = null; }
+    setState("出错", "err");
+    el.stage.textContent = msg;
+    el.go.disabled = false;
+    el.go.textContent = "重试";
+    progress(100, msg);
+  }
+
+  function reboot() {
+    if (poller) { clearInterval(poller); poller = null; }
+    try { if (emulator) emulator.destroy(); } catch (e) {}
+    emulator = null; booted = false; dead = false; lastLines = []; lastCursor = null;
+    if (term) term.reset();
+    el.boot.style.display = "";
+    el.term.classList.remove("on");
+    el.go.textContent = "启动 Linux";
+    el.go.disabled = false;
+    el.reboot.disabled = true;
+    setState("未启动", "");
+    el.progress.style.display = "none";
+    el.stage.textContent = "";
+    boot();
+  }
+
+  el.go.addEventListener("click", function () {
+    initTerm();
+    boot();
+  });
+  el.reboot.addEventListener("click", reboot);
+  el.fullscreen.addEventListener("click", function () {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen();
+  });
+})();
+</script>
+</body>
+</html>

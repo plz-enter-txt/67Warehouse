@@ -1,10 +1,66 @@
-# webterm — 浏览器里的真终端
+# webterm — 浏览器里的 Linux 终端
 
-用户打开网页 → 在服务器上 `fork` 一个真实 shell（`pty`）→ 通过 WebSocket 实时收发 → xterm.js 渲染。
+两套实现，都提供"在网页里执行真实命令"：
 
-零第三方依赖：服务端只用 Python 标准库，WebSocket 协议手写；xterm.js 已下载到 `vendor/`，离线可用。
+| 方案 | 终端在哪 | 需要后端 | 部署 |
+|---|---|---|---|
+| **Pages 静态版**（`pages/`） | 访客浏览器里的真 Linux 虚拟机（v86/WASM） | ❌ 不需要 | GitHub Pages，纯静态 |
+| **Python 版**（仓库根目录） | 服务器上的真 shell（`pty`） | ✅ 需要 | 自行部署 |
 
-## 运行
+---
+
+## 一、Pages 静态版（推荐，无需服务器）
+
+整个 Linux 系统以 WebAssembly 形式跑在**访客的浏览器里**——没有后端、不需要联网、访客之间天然隔离。
+
+- 在线地址：<https://plz-enter-txt.github.io/67Warehouse/>
+- 源码：`pages/index.html` + `pages/_vendor/`
+
+### 架构
+
+```
+浏览器
+ ├── xterm.js          渲染终端文本
+ └── v86 (WASM)        真实 x86 虚拟机
+      └── linux4.iso   完整 Linux 内核 + rootfs
+```
+
+内核的 VGA 文本输出经 `screen_adapter.get_text_screen()` 读出，逐行 diff 后写进 xterm.js；
+键盘输入经 `keyboard_adapter.simulate_char/press` 注入客户机。
+
+### 本地预览
+
+```bash
+cd pages && python3 -m http.server 8080
+# 浏览器打开 http://127.0.0.1:8080/
+```
+
+注意：**必须用 http 服务打开**，直接 `file://` 打开会因为 WASM/镜像的同源限制而加载失败。
+
+### 验证
+
+```bash
+node --experimental-vm-modules test_regression.js
+```
+
+真实启动 v86 + Linux，等 shell 提示符出现，注入命令并核对屏幕输出。
+
+### 已知限制
+
+- 启动需下载约 10 MB 资源（wasm + 镜像），首次稍慢。
+- VGA 文本模式为 80×25，不随窗口自适应。
+- 客户机为只读 CDROM 启动的 Linux 4.16（i686），没有持久化存储。
+- 键盘注入走 v86 的 keycode 映射，组合键（如 Ctrl+C）需逐个确认。
+
+---
+
+## 二、Python 版（服务器真 shell）
+
+用户打开网页 → 在服务器上 `fork` 一个真实 shell（`pty`）→ WebSocket 实时收发 → xterm.js 渲染。
+
+零第三方依赖：服务端只用 Python 标准库，WebSocket 协议手写。
+
+### 运行
 
 ```bash
 python3 server.py                     # 默认 127.0.0.1:8776，随机 token
@@ -20,7 +76,15 @@ webterm 已启动 -> http://127.0.0.1:8776/?t=xxxxxxxx
 
 浏览器打开该地址 → 点「打开终端」→ 进入 shell。
 
-## ⚠️ 安全说明（必读）
+### 验证
+
+```bash
+python3 server.py --port 8776 --token testtoken &
+python3 test_client.py 8776 testtoken
+python3 test_sessions.py 8776 testtoken 0
+```
+
+### ⚠️ 安全说明（必读）
 
 **这个程序的本质是：给能访问网页的人一个服务器 shell。** 请务必：
 
@@ -31,50 +95,23 @@ webterm 已启动 -> http://127.0.0.1:8776/?t=xxxxxxxx
 - 每次启动 token 随机生成（也可用 `--token` 固定）。**拿到 URL 就等于拿到 shell**，别贴到群里。
 - 需要多人/公网使用时，应自行加一层：反向代理 + HTTPS + 登录鉴权，并把 shell 跑在容器或低权限用户里。
 
-## 架构
-
-```
-浏览器 (xterm.js)  ──WebSocket 二进制帧──>  server.py  ──pty 读/写──>  zsh/bash
-      │                                        │
-      └── {"type":"resize","cols","rows"} ─────┘   → ioctl(TIOCSWINSZ)
-```
-
-- 每次 WebSocket 连接 `fork` 一个独立 shell + pty，多个标签页互不影响。
-- 终端输出原样塞进 WS 二进制帧；按键原样写回 pty（ANSI 颜色、Ctrl+C、方向键、vim 等全部可用）。
-- 窗口尺寸改变通过 JSON 控制帧下发，`stty size` 与实际一致。
-- 断连即 `SIGHUP` 回收 shell 及其子进程。
+---
 
 ## 文件
 
 | 文件 | 说明 |
 |---|---|
-| `server.py` | 服务端：HTTP 静态托管 + WebSocket 握手 + PTY 会话 |
-| `index.html` | 前端：xterm.js 终端、状态灯、重连按钮 |
-| `vendor/` | xterm.js 5.5.0 / addon-fit 0.10.0（本地化，离线可用） |
-| `test_client.py` | 端到端测试：命令执行、TERM、ANSI、窗口尺寸、退出 |
-| `test_sessions.py` | 会话隔离、错误 token 拒绝 |
+| `pages/index.html` | Pages 版前端（v86 + xterm.js） |
+| `pages/_vendor/` | v86 运行时、Linux 镜像、xterm.js（本地化，离线可用） |
+| `server.py` | Python 版服务端：HTTP + WebSocket + PTY 会话 |
+| `index.html` / `vendor/` | Python 版前端 |
+| `test_regression.js` | Pages 版端到端测试（真启动 Linux 并执行命令） |
+| `test_page.js` | Pages 版前端逻辑测试（DOM 桩） |
+| `test_client.py` / `test_sessions.py` | Python 版测试 |
+| `.github/workflows/pages.yml` | Pages 自动部署 |
 
-## 测试
+## 第三方资源
 
-```bash
-python3 server.py --port 8776 --token testtoken &
-python3 test_client.py 8776 testtoken
-python3 test_sessions.py 8776 testtoken 0
-```
-
-`test_client.py` 实测输出（本轮验证）：
-
-```
-[cmd] echo -> True
-[env] True           # 真实 /dev/pts/N
-[term] TERM -> True  # TERM=xterm-256color
-[ansi] True
-[winsize] 40 120 -> True
-RESULT: PASS
-```
-
-## 已知限制
-
-- 不支持 WebSocket 分片帧（浏览器不会发，第三方客户端需注意）。
-- 无会话持久化：刷新页面即新 shell。需要 tmux 级持久化可让 shell 命令自带 `tmux new -A -s webterm`。
-- 未内置 TLS，公网必须套反向代理。
+- [v86](https://github.com/copy/v86)（BSD）—— x86 模拟器
+- [xterm.js](https://xtermjs.org/)（MIT）—— 终端渲染
+- Linux 镜像 `linux4.iso` —— v86 项目提供
