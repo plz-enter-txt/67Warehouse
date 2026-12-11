@@ -20,13 +20,20 @@
 
 ```
 浏览器
- ├── xterm.js          渲染终端文本
+ ├── xterm.js          渲染终端文本（锁定 25 行，与客户机视口一一对应）
  └── v86 (WASM)        真实 x86 虚拟机
       └── linux4.iso   完整 Linux 内核 + rootfs
 ```
 
-内核的 VGA 文本输出经 `screen_adapter.get_text_screen()` 读出，逐行 diff 后写进 xterm.js；
-键盘输入经 `keyboard_adapter.simulate_char/press` 注入客户机。
+**屏幕同步（视口镜像）**：客户机是 VGA 文本模式 80x25 的固定视口，内核逐字符打印、
+写满一行换行、写满视口整体上滚。`screen_adapter.get_text_screen()` 每次返回的都是
+"当前这 25 行"。所以终端不能追加内容（那会把视口里的空白行也重复追加），
+而是**镜像**这个视口：终端行数锁定 25 行，客户机滚动时整屏重画，其余只重画变化的行。
+
+**按键注入（PC set-1 scancode）**：直接用 `keyboard_send_scancodes()` 发 scancode，
+绕开 v86 内部的 字符→keyCode→scancode 多层映射。实测：
+`simulate_char` 会丢字符甚至乱序（输入 `cd /mnt` 变成 `mnt/dc`），
+`simulate_press` 需要正确的 keyCode 且会报 "Missing char in map"。
 
 ### 本地预览
 
@@ -40,10 +47,17 @@ cd pages && python3 -m http.server 8080
 ### 验证
 
 ```bash
-node --experimental-vm-modules test_regression.js
+node --experimental-vm-modules test_regression.js   # 真启动 Linux 并执行命令
+node test_page.js                                    # 页面逻辑单测（13 项）
+node test_page_render.cjs                            # 真实 xterm.js 渲染真实 trace
 ```
 
-真实启动 v86 + Linux，等 shell 提示符出现，注入命令并核对屏幕输出。
+- `test_regression.js`：真实启动 v86 + Linux，等 shell 提示符出现，注入命令并核对输出。
+- `test_page_render.cjs`：**从 `pages/index.html` 里提取真实的 `pollScreen`/`sendKeys`**
+  （不是复制品，避免测试与实现漂移），喂真实 trace 给真实 xterm.js，逐行比对客户机视口。
+
+已知取舍：终端固定 25 行、不随窗口拉伸（为了保证行号与客户机视口一一对应）；
+客户机滚动时整屏重画一次（约 25 行，代价可忽略）。
 
 ### 已知限制
 
@@ -106,7 +120,9 @@ python3 test_sessions.py 8776 testtoken 0
 | `server.py` | Python 版服务端：HTTP + WebSocket + PTY 会话 |
 | `index.html` / `vendor/` | Python 版前端 |
 | `test_regression.js` | Pages 版端到端测试（真启动 Linux 并执行命令） |
-| `test_page.js` | Pages 版前端逻辑测试（DOM 桩） |
+| `test_page.js` | Pages 版前端逻辑测试（DOM 桩，13 项） |
+| `test_page_render.cjs` | 真实 xterm.js 渲染真实 trace，逐行比对客户机视口 |
+| `screen_trace2.json` | 真实客户机屏幕演进序列（含逐字符输入过程），回归基准数据 |
 | `test_client.py` / `test_sessions.py` | Python 版测试 |
 | `.github/workflows/pages.yml` | Pages 自动部署 |
 

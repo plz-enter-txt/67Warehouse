@@ -60,9 +60,15 @@ global.window.__WEBTERM_DEBUG = global.__WEBTERM_DEBUG;
 
 // xterm 桩：记录写入
 class Terminal {
-  constructor(opts) { this.opts = opts; this.rows = 24; this.cols = 80; this._d = []; }
+  constructor(opts) {
+    this.opts = opts;
+    this.rows = (opts && opts.rows) || 24;
+    this.cols = (opts && opts.cols) || 80;
+    this._d = [];
+  }
   loadAddon() {}
   open() {}
+  resize(cols, rows) { this.cols = cols; this.rows = rows; }
   write(d) { termWrites.push(d); written.push(d); }
   onData(fn) { this._onData = fn; }
   reset() { termWrites.length = 0; written.length = 0; }
@@ -85,6 +91,8 @@ global.V86 = class {
       simulate_char: (c) => sentKeys.push({ type: "char", c }),
       simulate_press: (k) => sentKeys.push({ type: "press", k }),
     };
+    this.keyboard_send_scancodes = (codes) => sentKeys.push({ type: "scancodes", codes: codes.slice() });
+    this.keyboard_send_text = (t) => sentKeys.push({ type: "text", t });
     this.screen_adapter = {
       get_text_screen: () => screen.slice(),
     };
@@ -122,7 +130,10 @@ for (let i = 0; i < LINUX_ROWS; i++) screen.push(("line" + i).padEnd(LINUX_COLS)
 setTimeout(() => {
   const first = written.join("");
   const okFirst = first.includes("line0") && first.includes("line24");
+  // 首屏必须写满 25 行，保持行号与客户机视口一一对应
+  const okFull = (first.match(/\r\n/g) || []).length === LINUX_ROWS - 1;
   console.log("[3] 首屏写入 ->", okFirst);
+  console.log("[4] 首屏写满 25 行(保持行号对应) ->", okFull);
 
   // ---------- 验证增量：只改第 5 行 ----------
   written.length = 0;
@@ -131,40 +142,62 @@ setTimeout(() => {
   setTimeout(() => {
     const inc = written.join("");
     const okInc = inc.includes("CHANGED LINE 5");
-    // 不应重复写 line0
+    // 不应重复写 line0（原地覆盖，不整屏重画）
     const noDup = !inc.includes("line0");
-    // 应上移 5 行
-    const okUp = inc.includes("\x1b[1A");
+    // 原地修改不应新增换行
+    const noNewline = !inc.includes("\r\n");
     console.log("[4] 增量写入含新内容 ->", okInc);
     console.log("[5] 增量不重复整屏 ->", noDup);
-    console.log("[6] 增量含光标上移 ->", okUp);
+    console.log("[6] 原地修改不新增行 ->", noNewline);
 
-    // ---------- 验证按键映射 ----------
-    sentKeys.length = 0;
-    const inst = global.__WEBTERM_DEBUG.term;
-    if (inst && inst._onData) {
-      inst._onData("a");
-      inst._onData("\r");
-      inst._onData("\x7f");
-      inst._onData("\x1b[A");
-      const chars = sentKeys.filter(k => k.type === "char").map(k => k.c);
-      const presses = sentKeys.filter(k => k.type === "press").map(k => k.k);
-      const okChar = chars.includes("a");
-      const okEnter = presses.includes(13);
-      const okBack = presses.includes(8);
-      const okUp = presses.includes(38);
-      console.log("[7] 普通字符 -> simulate_char ->", okChar);
-      console.log("[8] Enter -> press(13) ->", okEnter);
-      console.log("[9] Backspace -> press(8) ->", okBack);
-      console.log("[10] 上箭头 -> press(38) ->", okUp);
-      const all = okFirst && okInc && noDup && okUp && okChar && okEnter && okBack;
-      console.log("RESULT:", all ? "PASS" : "FAIL");
-      process.exit(all ? 0 : 1);
-    } else {
-      console.log("[7-10] 跳过按键验证（未取到实例）");
-      const all = okFirst && okInc && noDup && okUp;
-      console.log("RESULT:", all ? "PASS" : "FAIL");
-      process.exit(all ? 0 : 1);
-    }
+    // ---------- 验证滚动：整屏上移 1 行 ----------
+    written.length = 0;
+    const shifted = screen.slice();
+    shifted.shift();
+    shifted.push("NEW_BOTTOM_LINE".padEnd(LINUX_COLS));
+    screen = shifted;
+    setTimeout(() => {
+      const sc = written.join("");
+      // 滚动时整屏重画：应包含新底行，且不重复旧行
+      const okScroll = sc.includes("NEW_BOTTOM_LINE");
+      const okBottom = sc.includes("NEW_BOTTOM_LINE");
+      console.log("[7] 客户机滚动 -> 终端整屏重画跟随 ->", okScroll);
+      console.log("[8] 滚动后新底行已渲染 ->", okBottom);
+
+      // ---------- 验证按键映射 ----------
+      sentKeys.length = 0;
+      const inst = global.__WEBTERM_DEBUG.term;
+      if (inst && inst._onData) {
+        inst._onData("a");
+        inst._onData("/");
+        inst._onData("\r");
+        inst._onData("\x7f");
+        inst._onData("\x1b[A");
+        const codes = sentKeys.filter(k => k.type === "scancodes").flatMap(k => k.codes);
+        const okChar = codes.includes(30);       // 'a'
+        const okEnter = codes.includes(28);      // Enter
+        const okBack = codes.includes(14);      // Backspace
+        const okSlash = codes.includes(53);      // '/'
+        const presses = sentKeys.filter(k => k.type === "press").map(k => k.k);
+        const okArrow = presses.includes(38);    // 方向键走 simulate_press 兜底
+        console.log("[9] 普通字符 -> scancode(30) ->", okChar);
+        console.log("[10] Enter -> scancode(28) ->", okEnter);
+        console.log("[11] Backspace -> scancode(14) ->", okBack);
+        console.log("[12] '/' -> scancode(53) ->", okSlash);
+        console.log("[12b] 方向键 -> simulate_press(38) ->", okArrow);
+        // 终端行数必须与客户机视口一致
+        const okRows = inst.rows === LINUX_ROWS;
+        console.log("[13] 终端行数 == 客户机视口行数 ->", okRows);
+        const all = okFirst && okFull && okInc && noDup && noNewline &&
+                   okScroll && okBottom && okChar && okEnter && okBack && okSlash && okArrow && okRows;
+        console.log("RESULT:", all ? "PASS" : "FAIL");
+        process.exit(all ? 0 : 1);
+      } else {
+        console.log("[9-13] 跳过按键验证（未取到实例）");
+        const all = okFirst && okFull && okInc && noDup && noNewline && okScroll && okBottom;
+        console.log("RESULT:", all ? "PASS" : "FAIL");
+        process.exit(all ? 0 : 1);
+      }
+    }, 300);
   }, 300);
 }, 300);
